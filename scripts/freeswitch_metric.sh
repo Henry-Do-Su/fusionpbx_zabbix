@@ -1,466 +1,280 @@
 #!/bin/bash
 # =============================================================================
-# freeswitch_metric.sh - Collects FreeSWITCH, FusionPBX and Event Guard metrics
+# freeswitch_metric.sh - Collects FreeSWITCH / FusionPBX metrics for Zabbix
 # Place in: /etc/zabbix/scripts/freeswitch_metric.sh
+#
+# The Zabbix template polls a small number of "master" metrics that return
+# JSON (status_json, counts_json, gateways_json) and derives every other item
+# from them with dependent items. That keeps it to a handful of fs_cli runs
+# per poll and means all values in one poll come from the same instant.
+#
+# Failure handling: if FreeSWITCH cannot be queried, metrics print
+# "ZBX_NOTSUPPORTED: <reason>" and exit non-zero, so Zabbix shows the item as
+# unsupported with the reason instead of recording a misleading 0.
+# The one exception is "ready", which must return 0 so the DOWN trigger fires.
 # =============================================================================
 
-set -euo pipefail
+set -uo pipefail
 
-CONFIG_FILE="/etc/zabbix/freeswitch_monitor.conf"
+CONFIG_FILE="${FREESWITCH_MONITOR_CONF:-/etc/zabbix/freeswitch_monitor.conf}"
 
 if [[ -f "${CONFIG_FILE}" ]]; then
-    # shellcheck disable=SC1091
+    # shellcheck source=/dev/null
     . "${CONFIG_FILE}"
 fi
 
 # --- FreeSWITCH defaults ---
-FS_CLI="${FS_CLI:-/usr/local/freeswitch/bin/fs_cli}"
+FS_CLI="${FS_CLI:-/usr/bin/fs_cli}"
 FS_TIMEOUT="${FS_TIMEOUT:-5}"
+# Extra fs_cli arguments, e.g. "-H 127.0.0.1 -P 8021". Put the ESL password in
+# /etc/fs_cli.conf rather than here: arguments are visible in `ps`.
+FS_CLI_ARGS="${FS_CLI_ARGS:-}"
 
-# --- iptables / FusionPBX Event Guard defaults ---
-IPTABLES="${IPTABLES:-/usr/sbin/iptables}"
-IPTABLES_TIMEOUT="${IPTABLES_TIMEOUT:-5}"
-EVENT_GUARD_CHAINS="${EVENT_GUARD_CHAINS:-sip-auth-ip sip-auth-fail}"
+FS_STATUS_CMD='json {"command":"status","data":""}'
 
-fs_cmd() {
-    local result
-    result=$(timeout "${FS_TIMEOUT}" "${FS_CLI}" -x "$1" 2>/dev/null) || true
-    printf '%s\n' "${result}"
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+
+unsupported() {
+    printf 'ZBX_NOTSUPPORTED: %s\n' "$*"
+    exit 1
 }
 
-first_int() {
+# fs_api CMD - run an API command through fs_cli.
+# On success sets FS_OUT and returns 0. On failure sets FS_ERR and returns 1.
+FS_OUT=""
+FS_ERR=""
+fs_api() {
+    local -a extra=()
+    local rc=0
+
+    FS_OUT=""
+    FS_ERR=""
+
+    if [[ ! -x "${FS_CLI}" ]]; then
+        FS_ERR="fs_cli not found or not executable at ${FS_CLI} (set FS_CLI in ${CONFIG_FILE})"
+        return 1
+    fi
+
+    if [[ -n "${FS_CLI_ARGS}" ]]; then
+        read -r -a extra <<< "${FS_CLI_ARGS}"
+    fi
+
+    FS_OUT=$(timeout "${FS_TIMEOUT}" "${FS_CLI}" "${extra[@]}" -x "$1" 2>&1) || rc=$?
+
+    if [[ ${rc} -eq 124 ]]; then
+        FS_ERR="fs_cli timed out after ${FS_TIMEOUT}s running '$1'"
+        return 1
+    fi
+
+    if [[ ${rc} -ne 0 || -z "${FS_OUT//[[:space:]]/}" || "${FS_OUT}" == *"Error Connecting"* ]]; then
+        FS_ERR="fs_cli could not query FreeSWITCH (exit ${rc}); check the event socket and /etc/fs_cli.conf password"
+        return 1
+    fi
+
+    if [[ "${FS_OUT}" == -ERR* || "${FS_OUT}" == -USAGE* ]]; then
+        FS_ERR="FreeSWITCH rejected '$1': $(head -n 1 <<< "${FS_OUT}")"
+        return 1
+    fi
+
+    return 0
+}
+
+# Run fs_api or bail out as unsupported.
+fs_api_or_die() {
+    fs_api "$1" || unsupported "${FS_ERR}"
+}
+
+# Parse the "N total." line that `show ... count` and `show channels like`
+# print. Only that line is read, so row data can never be mistaken for it.
+total_line() {
     awk '
-        BEGIN { found = 0 }
-        {
-            for (i = 1; i <= NF; i++) {
-                gsub(/,/, "", $i)
-                if ($i ~ /^[0-9]+$/) {
-                    print $i
-                    found = 1
-                    exit
-                }
-            }
+        /^[0-9]+ total\.$/ { n = $1; found = 1 }
+        END { if (found) print n; else exit 1 }
+    ' <<< "${1:-}"
+}
+
+fs_count() {
+    local n
+    fs_api_or_die "$1"
+    n=$(total_line "${FS_OUT}") || unsupported "unexpected output from '$1'"
+    printf '%s\n' "${n}"
+}
+
+fs_status_json() {
+    fs_api_or_die "${FS_STATUS_CMD}"
+    if [[ "${FS_OUT}" != *'"status":"success"'* ]]; then
+        unsupported "unexpected reply to json status: $(head -c 200 <<< "${FS_OUT}")"
+    fi
+}
+
+# Read a numeric field from a named object in the compact status JSON,
+# e.g. json_field "count" "active" -> sessions.count.active.
+json_field() {
+    local obj="$1" field="$2"
+    sed -n "s/.*\"${obj}\":{\([^}]*\)}.*/\1/p" <<< "${FS_OUT}" \
+        | tr ',' '\n' \
+        | sed -n "s/^\"${field}\":\([-0-9.]*\)$/\1/p" \
+        | head -n 1
+}
+
+# Convert `sofia xmlstatus gateway` into
+# {"total":N,"failed":N,"data":[{"name":...,"ok":1,...},...]}
+gateways_to_json() {
+    awk '
+        function esc(s) {
+            gsub(/\\/, "\\\\", s)
+            gsub(/"/, "\\\"", s)
+            gsub(/\t/, " ", s)
+            return s
+        }
+        function num(s) { return (s ~ /^-?[0-9]+(\.[0-9]+)?$/) ? s : 0 }
+        function tag(line, t,    v) {
+            v = line
+            sub("^[[:space:]]*<" t ">", "", v)
+            sub("</" t ">.*$", "", v)
+            return v
+        }
+        /<gateway>/ {
+            in_gw = 1
+            delete g
+            next
+        }
+        in_gw && /<\/gateway>/ {
+            in_gw = 0
+            state = g["state"]
+            status = g["status"]
+            # "sip:host:port;transport=tcp" -> "host:port" for item names.
+            proxy = g["proxy"]
+            sub(/^sips?:/, "", proxy)
+            sub(/;.*$/, "", proxy)
+            # status is DOWN when registration fails, or when OPTIONS pings
+            # fail on a non-registering (IP-auth) trunk.
+            ok = (status == "UP" && state !~ /^(FAILED|FAIL_WAIT|TIMEOUT|EXPIRED|DOWN|UNREGED)$/) ? 1 : 0
+            failed += (ok ? 0 : 1)
+            total++
+            out = out (total > 1 ? "," : "") sprintf( \
+                "{\"name\":\"%s\",\"profile\":\"%s\",\"proxy\":\"%s\",\"realm\":\"%s\"," \
+                "\"ping\":%d,\"state\":\"%s\",\"status\":\"%s\",\"ok\":%d," \
+                "\"pingtime\":%s,\"uptime\":%d,\"calls_in\":%s,\"calls_out\":%s," \
+                "\"failed_calls_in\":%s,\"failed_calls_out\":%s}", \
+                esc(g["name"]), esc(g["profile"]), esc(proxy), esc(g["realm"]), \
+                (g["ping"] + 0 > 0) ? 1 : 0, \
+                esc(state), esc(status), ok, \
+                num(g["pingtime"]), int(num(g["uptime-usec"]) / 1000000), \
+                num(g["calls-in"]), num(g["calls-out"]), \
+                num(g["failed-calls-in"]), num(g["failed-calls-out"]))
+            next
+        }
+        in_gw && /^[[:space:]]*<[a-z-]+>.*<\/[a-z-]+>/ {
+            t = $0
+            sub(/^[[:space:]]*</, "", t)
+            sub(/>.*$/, "", t)
+            g[t] = tag($0, t)
         }
         END {
-            if (!found) print 0
+            printf "{\"total\":%d,\"failed\":%d,\"data\":[%s]}\n", total, failed, out
         }
     ' <<< "${1:-}"
 }
 
-clean_text() {
-    tr -d ',' <<< "${1:-}"
-}
-
-iptables_cmd() {
-    timeout "${IPTABLES_TIMEOUT}" sudo -n "${IPTABLES}" "$@" 2>/dev/null || true
-}
-
-iptables_check() {
-    timeout "${IPTABLES_TIMEOUT}" sudo -n "${IPTABLES}" "$@" >/dev/null 2>&1
-}
-
-event_guard_chain_allowed() {
-    case "${1:-}" in
-        sip-auth-ip|sip-auth-fail)
-            return 0
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-}
-
-valid_event_guard_chain() {
-    if event_guard_chain_allowed "${1:-}"; then
-        return 0
-    fi
-
-    echo "ZBX_NOTSUPPORTED: invalid Event Guard chain '${1:-}'"
-    exit 1
-}
-
-event_guard_ips() {
-    local chain="${1:-}"
-    valid_event_guard_chain "${chain}"
-
-    iptables_cmd -S "${chain}" | awk -v chain="${chain}" '
-        $1 == "-A" && $2 == chain {
-            source = ""
-            target = ""
-
-            for (i = 3; i <= NF; i++) {
-                if ($i == "-s" && (i + 1) <= NF) {
-                    source = $(i + 1)
-                }
-                if ($i == "-j" && (i + 1) <= NF) {
-                    target = $(i + 1)
-                }
-            }
-
-            if (source != "" && (target == "DROP" || target == "REJECT")) {
-                print source
-            }
-        }
-    ' | sed 's#/32$##'
-}
-
-event_guard_counter() {
-    local chain="${1:-}"
-    local mode="${2:-packets}"
-    valid_event_guard_chain "${chain}"
-
-    iptables_cmd -L "${chain}" -n -v -x | awk -v mode="${mode}" '
-        NR > 2 && ($3 == "DROP" || $3 == "REJECT") {
-            packets += $1
-            bytes += $2
-        }
-        END {
-            if (mode == "bytes") {
-                print bytes + 0
-            }
-            else {
-                print packets + 0
-            }
-        }
-    '
-}
-
-event_guard_lld() {
-    local first=1
-    local chain
-
-    printf '{"data":['
-
-    for chain in ${EVENT_GUARD_CHAINS}; do
-        if ! event_guard_chain_allowed "${chain}"; then
-            continue
-        fi
-
-        if iptables_check -S "${chain}"; then
-            if [[ ${first} -eq 0 ]]; then
-                printf ','
-            fi
-
-            printf '{"{#CHAIN}":"%s"}' "${chain}"
-            first=0
-        fi
-    done
-
-    printf ']}\n'
-}
-
-event_guard_all_total() {
-    local chain
-    local total=0
-    local count
-
-    for chain in ${EVENT_GUARD_CHAINS}; do
-        if ! event_guard_chain_allowed "${chain}"; then
-            continue
-        fi
-
-        count=$(event_guard_ips "${chain}" | awk 'END { print NR + 0 }')
-        total=$((total + count))
-    done
-
-    echo "${total}"
-}
-
-event_guard_all_unique() {
-    local chain
-
-    for chain in ${EVENT_GUARD_CHAINS}; do
-        if ! event_guard_chain_allowed "${chain}"; then
-            continue
-        fi
-
-        event_guard_ips "${chain}"
-    done | sort -u | awk 'END { print NR + 0 }'
-}
-
-event_guard_all_duplicates() {
-    local total
-    local unique
-
-    total=$(event_guard_all_total)
-    unique=$(event_guard_all_unique)
-
-    echo $((total - unique))
-}
-
-event_guard_all_counter() {
-    local mode="${1:-packets}"
-    local chain
-    local total=0
-    local count
-
-    for chain in ${EVENT_GUARD_CHAINS}; do
-        if ! event_guard_chain_allowed "${chain}"; then
-            continue
-        fi
-
-        count=$(event_guard_counter "${chain}" "${mode}")
-        total=$((total + count))
-    done
-
-    echo "${total}"
-}
+# -----------------------------------------------------------------------------
+# Metrics
+# -----------------------------------------------------------------------------
 
 METRIC="${1:-}"
 
 case "${METRIC}" in
 
-    # -------------------------------------------------------------------------
-    # FreeSWITCH calls
-    # -------------------------------------------------------------------------
+    # --- Master items used by the template ---------------------------------
 
-    calls_total)
-        RAW=$(fs_cmd "show calls count")
-        first_int "${RAW}"
+    status_json)
+        # Full `json status` reply: sessions, CPS, idle CPU, uptime, version.
+        fs_status_json
+        printf '%s\n' "${FS_OUT}"
         ;;
 
-    calls_inbound)
-        RAW=$(fs_cmd "show calls count inbound")
-        first_int "${RAW}"
+    counts_json)
+        CALLS=$(fs_count "show calls count") || { echo "${CALLS}"; exit 1; }
+        CHANNELS=$(fs_count "show channels count") || { echo "${CHANNELS}"; exit 1; }
+        REGS=$(fs_count "show registrations count") || { echo "${REGS}"; exit 1; }
+        # Channels to/from a FreeSWITCH gateway (sofia/gateway/...): trunk legs.
+        # Inbound calls from IP-authenticated carriers arrive on the profile
+        # (sofia/external/...), so this mainly counts outbound trunk legs.
+        GW_CHANNELS=$(fs_count "show channels like sofia/gateway/%") || { echo "${GW_CHANNELS}"; exit 1; }
+        printf '{"calls":%s,"channels":%s,"registrations":%s,"gateway_channels":%s}\n' \
+            "${CALLS}" "${CHANNELS}" "${REGS}" "${GW_CHANNELS}"
         ;;
 
-    calls_outbound)
-        RAW=$(fs_cmd "show calls count outbound")
-        first_int "${RAW}"
-        ;;
-
-    # -------------------------------------------------------------------------
-    # FreeSWITCH channels
-    # -------------------------------------------------------------------------
-
-    channels_count)
-        RAW=$(fs_cmd "show channels count")
-        first_int "${RAW}"
-        ;;
-
-    # -------------------------------------------------------------------------
-    # FreeSWITCH sessions
-    # -------------------------------------------------------------------------
-
-    sessions_current)
-        RAW=$(clean_text "$(fs_cmd "status")")
-        awk '
-            BEGIN { found = 0 }
-            /^[0-9]+ session\(s\) - peak [0-9]+/ {
-                print $1
-                found = 1
-                exit
-            }
-            END {
-                if (!found) print 0
-            }
-        ' <<< "${RAW}"
-        ;;
-
-    sessions_peak)
-        RAW=$(clean_text "$(fs_cmd "status")")
-        awk '
-            BEGIN { found = 0 }
-            /^[0-9]+ session\(s\) - peak [0-9]+/ {
-                for (i = 1; i <= NF; i++) {
-                    if ($i == "peak" && (i + 1) <= NF && $(i + 1) ~ /^[0-9]+$/) {
-                        print $(i + 1)
-                        found = 1
-                        exit
-                    }
-                }
-            }
-            END {
-                if (!found) print 0
-            }
-        ' <<< "${RAW}"
-        ;;
-
-    sessions_max)
-        RAW=$(clean_text "$(fs_cmd "status")")
-        awk '
-            BEGIN { found = 0 }
-            /^[0-9]+ session\(s\) max$/ {
-                print $1
-                found = 1
-                exit
-            }
-            END {
-                if (!found) print 0
-            }
-        ' <<< "${RAW}"
-        ;;
-
-    sessions_per_sec_current)
-        RAW=$(clean_text "$(fs_cmd "status")")
-        awk '
-            BEGIN { found = 0 }
-            /^[0-9]+ session\(s\) per Sec out of max [0-9]+/ {
-                print $1
-                found = 1
-                exit
-            }
-            END {
-                if (!found) print 0
-            }
-        ' <<< "${RAW}"
-        ;;
-
-    sessions_per_sec_max)
-        RAW=$(clean_text "$(fs_cmd "status")")
-        awk '
-            BEGIN { found = 0 }
-            /^[0-9]+ session\(s\) per Sec out of max [0-9]+/ {
-                for (i = 1; i <= NF; i++) {
-                    if ($i == "max" && (i + 1) <= NF && $(i + 1) ~ /^[0-9]+$/) {
-                        print $(i + 1)
-                        found = 1
-                        exit
-                    }
-                }
-            }
-            END {
-                if (!found) print 0
-            }
-        ' <<< "${RAW}"
-        ;;
-
-    # -------------------------------------------------------------------------
-    # FreeSWITCH registrations
-    # -------------------------------------------------------------------------
-
-    registrations)
-        RAW=$(fs_cmd "show registrations count")
-        first_int "${RAW}"
-        ;;
-
-    # -------------------------------------------------------------------------
-    # FreeSWITCH health
-    # -------------------------------------------------------------------------
-
-    uptime)
-        RAW=$(clean_text "$(fs_cmd "status")")
-        awk '
-            BEGIN {
-                years = 0
-                days = 0
-                hours = 0
-                minutes = 0
-                seconds = 0
-            }
-            {
-                for (i = 1; i <= NF; i++) {
-                    if ($i ~ /^years?$/) {
-                        years = $(i - 1)
-                    }
-                    if ($i ~ /^days?$/) {
-                        days = $(i - 1)
-                    }
-                    if ($i ~ /^hours?$/) {
-                        hours = $(i - 1)
-                    }
-                    if ($i ~ /^minutes?$/) {
-                        minutes = $(i - 1)
-                    }
-                    if ($i ~ /^seconds?$/) {
-                        seconds = $(i - 1)
-                    }
-                }
-            }
-            END {
-                print years * 31536000 + days * 86400 + hours * 3600 + minutes * 60 + seconds
-            }
-        ' <<< "${RAW}"
+    gateways_json)
+        fs_api_or_die "sofia xmlstatus gateway"
+        if [[ "${FS_OUT}" != *"<gateways>"* ]]; then
+            unsupported "unexpected reply to 'sofia xmlstatus gateway' (is mod_sofia loaded?)"
+        fi
+        gateways_to_json "${FS_OUT}"
         ;;
 
     ready)
-        RAW=$(fs_cmd "status")
-        if [[ -n "${RAW}" && "${RAW}" == *"is ready"* ]]; then
+        # Deliberately never unsupported: 0 means down OR unreachable via ESL.
+        if fs_api "${FS_STATUS_CMD}" && [[ "${FS_OUT}" == *'"systemStatus":"ready"'* ]]; then
             echo 1
         else
             echo 0
         fi
+        ;;
+
+    uptime)
+        fs_api_or_die "uptime"
+        UPTIME=$(awk '/^[0-9]+$/ { print; exit }' <<< "${FS_OUT}")
+        [[ -n "${UPTIME}" ]] || unsupported "unexpected output from 'uptime'"
+        echo "${UPTIME}"
+        ;;
+
+    # --- Single-value metrics (kept for compatibility with older templates) --
+
+    calls_total)
+        fs_count "show calls count"
+        ;;
+
+    calls_inbound|calls_outbound)
+        # Deprecated: FreeSWITCH ignores the inbound/outbound argument, so these
+        # always equalled calls_total. Removed from the template.
+        fs_count "show calls count"
+        ;;
+
+    channels_count)
+        fs_count "show channels count"
+        ;;
+
+    gateway_channels)
+        fs_count "show channels like sofia/gateway/%"
+        ;;
+
+    registrations)
+        fs_count "show registrations count"
+        ;;
+
+    sessions_current|sessions_peak|sessions_peak_5min|sessions_max|sessions_per_sec_current|sessions_per_sec_max)
+        fs_status_json
+        case "${METRIC}" in
+            sessions_current)         VALUE=$(json_field count active) ;;
+            sessions_peak)            VALUE=$(json_field count peak) ;;
+            sessions_peak_5min)       VALUE=$(json_field count peak5Min) ;;
+            sessions_max)             VALUE=$(json_field count limit) ;;
+            sessions_per_sec_current) VALUE=$(json_field rate current) ;;
+            sessions_per_sec_max)     VALUE=$(json_field rate max) ;;
+        esac
+        [[ -n "${VALUE}" ]] || unsupported "field missing from json status reply"
+        echo "${VALUE}"
         ;;
 
     gateways_failed)
-        RAW=$(fs_cmd "sofia status")
-        COUNT=$(grep -cE 'UNREGED|FAILED|EXPIRED' <<< "${RAW}" || true)
-        echo "${COUNT:-0}"
-        ;;
-
-    # -------------------------------------------------------------------------
-    # FusionPBX Event Guard / iptables
-    # -------------------------------------------------------------------------
-
-    event_guard_lld)
-        event_guard_lld
-        ;;
-
-    event_guard_chain_exists)
-        CHAIN="${2:-}"
-        valid_event_guard_chain "${CHAIN}"
-
-        if iptables_check -S "${CHAIN}"; then
-            echo 1
-        else
-            echo 0
-        fi
-        ;;
-
-    event_guard_banned_total)
-        CHAIN="${2:-}"
-        event_guard_ips "${CHAIN}" | awk 'END { print NR + 0 }'
-        ;;
-
-    event_guard_banned_unique)
-        CHAIN="${2:-}"
-        event_guard_ips "${CHAIN}" | sort -u | awk 'END { print NR + 0 }'
-        ;;
-
-    event_guard_banned_duplicates)
-        CHAIN="${2:-}"
-        TOTAL=$(event_guard_ips "${CHAIN}" | awk 'END { print NR + 0 }')
-        UNIQUE=$(event_guard_ips "${CHAIN}" | sort -u | awk 'END { print NR + 0 }')
-        echo $((TOTAL - UNIQUE))
-        ;;
-
-    event_guard_banned_list)
-        CHAIN="${2:-}"
-        event_guard_ips "${CHAIN}" | sort -u | paste -sd ',' -
-        ;;
-
-    event_guard_packets)
-        CHAIN="${2:-}"
-        event_guard_counter "${CHAIN}" packets
-        ;;
-
-    event_guard_bytes)
-        CHAIN="${2:-}"
-        event_guard_counter "${CHAIN}" bytes
-        ;;
-
-    event_guard_banned_total_all)
-        event_guard_all_total
-        ;;
-
-    event_guard_banned_unique_all)
-        event_guard_all_unique
-        ;;
-
-    event_guard_banned_duplicates_all)
-        event_guard_all_duplicates
-        ;;
-
-    event_guard_packets_all)
-        event_guard_all_counter packets
-        ;;
-
-    event_guard_bytes_all)
-        event_guard_all_counter bytes
+        fs_api_or_die "sofia xmlstatus gateway"
+        gateways_to_json "${FS_OUT}" | sed -n 's/^{"total":[0-9]*,"failed":\([0-9]*\),.*/\1/p'
         ;;
 
     *)
-        echo "ZBX_NOTSUPPORTED: unknown metric '${METRIC}'"
-        exit 1
+        unsupported "unknown metric '${METRIC}'"
         ;;
 esac
