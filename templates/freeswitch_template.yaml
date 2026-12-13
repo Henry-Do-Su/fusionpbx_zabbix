@@ -1,93 +1,767 @@
 zabbix_export:
-  version: '7.4'
+  version: '7.0'
   template_groups:
     - uuid: 1d12408342854fd5a4436dd6d5d1bd4a
       name: Templates/Telephony
   templates:
     - uuid: d1bb3cf6acf747dbaea1f86b08d55843
-      template: 'FS Fusionpbx Zabbix Agent'
-      name: 'FS Fusionpbx Zabbix Agent'
+      template: FS Fusionpbx Zabbix Agent
+      name: FS Fusionpbx Zabbix Agent
+      description: |-
+        FreeSWITCH / FusionPBX monitoring through Zabbix agent UserParameters (fs_cli), no SNMP needed.
+
+        Install the agent side with scripts/install.sh from https://github.com/Henry-Do-Su/fusionpbx_zabbix before linking this template.
       groups:
         - name: Templates/Telephony
       items:
-        - uuid: 3dc60ef0cb684ec09b81ee0d2e08e34b
-          name: 'Inbound calls'
-          key: freeswitch.calls.inbound
-          delay: 30s
-        - uuid: d24c50129efd47fc9bcddadded3746e2
-          name: 'Outbound calls'
-          key: freeswitch.calls.outbound
-          delay: 30s
-        - uuid: 9e49872624e64c32a399e3e49fea5600
-          name: 'Total active calls'
-          key: freeswitch.calls.total
-          delay: 30s
-        - uuid: dd2b1ae942774422ae28bb795b7ebb69
-          name: 'Active channels'
-          key: freeswitch.channels.count
-          delay: 30s
-        - uuid: c73c2dae58e04cf2a266398b836865f3
-          name: 'Failed gateways'
-          key: freeswitch.gateways.failed
-          triggers:
-            - uuid: 4c31ea968f5b4c18ad512c2c1e58381c
-              expression: 'last(/FS Fusionpbx Zabbix Agent/freeswitch.gateways.failed)>0'
-              name: 'Failed gateways'
-              priority: HIGH
-        - uuid: 9b0c3ed46f6b4d3fa8e30b2f998b3301
-          name: 'SIP registrations'
-          key: freeswitch.registrations.count
-        - uuid: b586b4959d5e4de19a002db1b1330085
-          name: 'Current sessions'
-          key: freeswitch.sessions.current
-          delay: 30s
-          triggers:
-            - uuid: 1b861e31467b44738770951405eaeeb3
-              expression: 'last(/FS Fusionpbx Zabbix Agent/freeswitch.sessions.current)>last(/FS Fusionpbx Zabbix Agent/freeswitch.sessions.current)*0.8'
-              name: 'Sessions above 80%'
-              priority: HIGH
-        - uuid: 8fbb33b05c2a4760aec785c372f0d5cd
-          name: 'Max sessions'
-          key: freeswitch.sessions.max
-          delay: 5m
-        - uuid: 0cec1ad34a77454796746cd1d9482908
-          name: 'Peak sessions'
-          key: freeswitch.sessions.peak
-          delay: 5m
-        - uuid: a997057cdf1d400384f49d840568e94e
-          name: 'Current CPS'
-          key: freeswitch.sessions_per_sec.current
-          delay: 30s
-        - uuid: 5eaee50c4d824ff1a714f8b5286e8e46
-          name: 'Max CPS'
-          key: freeswitch.sessions_per_sec.max
-          delay: 5m
+        - uuid: 1c3408247c6944d28dec0ee13b35a279
+          name: Get status
+          key: freeswitch.status.json
+          delay: '{$FS.INTERVAL}'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: Raw reply to fs_cli -x 'json {"command":"status"}'. Feeds the session, CPS, CPU, uptime and version items.
+          tags:
+            - tag: component
+              value: raw
+        - uuid: cd15a73cc59441a5b56fbdfdd8522ec8
+          name: Get counts
+          key: freeswitch.counts.json
+          delay: '{$FS.INTERVAL}'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: Calls, channels, registrations and gateway channels in one JSON object.
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 4fb524761e7a4d25bccec7b7832945ce
+          name: Get gateways
+          key: freeswitch.gateways.json
+          delay: '{$FS.GW.INTERVAL}'
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: All sofia gateways (sofia xmlstatus gateway) converted to JSON. Feeds gateway discovery.
+          tags:
+            - tag: component
+              value: raw
         - uuid: b5a8969672c246e0ae5e0f0116bf3ed4
-          name: 'Service status'
+          name: Service status
           key: freeswitch.status.ready
-          delay: 30s
+          delay: '{$FS.INTERVAL}'
+          description: 1 = FreeSWITCH reports ready. 0 = down, not ready, or not reachable over the event socket.
+          valuemap:
+            name: FreeSWITCH ready state
+          tags:
+            - tag: component
+              value: health
           triggers:
             - uuid: 153ae8691c01452880b2baaf28a31e6c
-              expression: 'last(/FS Fusionpbx Zabbix Agent/freeswitch.status.ready)=0'
-              name: 'FreeSWITCH is DOWN'
+              expression: max(/FS Fusionpbx Zabbix Agent/freeswitch.status.ready,#2)=0
+              name: FreeSWITCH is down
+              event_name: FreeSWITCH is down or not responding on the event socket
               priority: DISASTER
+              description: Two consecutive checks failed. Either FreeSWITCH is not running/ready, or fs_cli cannot connect (event socket down, or the password in /etc/fs_cli.conf is wrong).
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: b586b4959d5e4de19a002db1b1330085
+          name: Current sessions
+          type: DEPENDENT
+          key: freeswitch.sessions.current
+          delay: '0'
+          description: Active sessions (channels) right now.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.response.sessions.count.active
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: sessions
+        - uuid: 0cec1ad34a77454796746cd1d9482908
+          name: Peak sessions since start
+          type: DEPENDENT
+          key: freeswitch.sessions.peak
+          delay: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.response.sessions.count.peak
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: sessions
+        - uuid: 1eb8b4645cce4947a16b5cab46e9d335
+          name: Peak sessions, last 5 minutes
+          type: DEPENDENT
+          key: freeswitch.sessions.peak5min
+          delay: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.response.sessions.count.peak5Min
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: sessions
+        - uuid: 8fbb33b05c2a4760aec785c372f0d5cd
+          name: Max sessions
+          type: DEPENDENT
+          key: freeswitch.sessions.max
+          delay: '0'
+          description: Configured max-sessions limit.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.response.sessions.count.limit
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: sessions
+        - uuid: a997057cdf1d400384f49d840568e94e
+          name: Current CPS
+          type: DEPENDENT
+          key: freeswitch.sessions_per_sec.current
+          delay: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.response.sessions.rate.current
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: sessions
+        - uuid: bc4f5dd31a754143ab2ca452d30ccc1f
+          name: Peak CPS, last 5 minutes
+          type: DEPENDENT
+          key: freeswitch.sessions_per_sec.peak5min
+          delay: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.response.sessions.rate.peak5Min
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: sessions
+        - uuid: 5eaee50c4d824ff1a714f8b5286e8e46
+          name: Max CPS
+          type: DEPENDENT
+          key: freeswitch.sessions_per_sec.max
+          delay: '0'
+          description: Configured sessions-per-second limit. Calls above it are rejected.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.response.sessions.rate.max
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: sessions
+        - uuid: 6248872e53b34afebc6d2aaa571b555b
+          name: Idle CPU
+          type: DEPENDENT
+          key: freeswitch.cpu.idle
+          delay: '0'
+          value_type: FLOAT
+          units: '%'
+          description: Idle CPU as measured by FreeSWITCH.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.response.idleCPU.allowed
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: system
+          triggers:
+            - uuid: be67b20970454447b7636ecba38c4750
+              expression: max(/FS Fusionpbx Zabbix Agent/freeswitch.cpu.idle,5m)<{$FS.CPU.IDLE.MIN.WARN}
+              name: 'FreeSWITCH: Idle CPU is low'
+              event_name: 'FreeSWITCH: Idle CPU below {$FS.CPU.IDLE.MIN.WARN}% for 5m'
+              opdata: 'Idle: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: If idle CPU falls below min-idle-cpu (when set), FreeSWITCH starts rejecting calls.
+              tags:
+                - tag: scope
+                  value: performance
+        - uuid: 8df2660b163747baa681fb36a5bcde2a
+          name: Min idle CPU setting
+          type: DEPENDENT
+          key: freeswitch.cpu.idle_min
+          delay: '0'
+          value_type: FLOAT
+          units: '%'
+          description: Configured min-idle-cpu. 0 means the check is disabled.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.response.idleCPU.used
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: system
         - uuid: 8c415b8ae25d438b9520894dc1202df0
           name: Uptime
+          type: DEPENDENT
           key: freeswitch.uptime.seconds
-          delay: 5m
-          units: seconds
+          delay: '0'
+          units: uptime
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |-
+                  var u = JSON.parse(value).response.uptime;
+                  // FreeSWITCH splits uptime into 365-day years, so this is exact.
+                  return ((u.years * 365 + u.days) * 24 + u.hours) * 3600 + u.minutes * 60 + u.seconds;
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: health
           triggers:
             - uuid: 0f502198f325471ca64276f00bf9248a
-              expression: 'last(/FS Fusionpbx Zabbix Agent/freeswitch.uptime.seconds)<300'
-              name: 'Recently restarted'
+              expression: last(/FS Fusionpbx Zabbix Agent/freeswitch.uptime.seconds)<10m
+              name: FreeSWITCH has been restarted
+              event_name: FreeSWITCH has been restarted (uptime < 10m)
               priority: WARNING
+              manual_close: 'YES'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 9c80d9afb0614eb0bbbfd3a9fc172e63
+          name: Version
+          type: DEPENDENT
+          key: freeswitch.version
+          delay: '0'
+          history: 7d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.response.version
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: freeswitch.status.json
+          tags:
+            - tag: component
+              value: health
+          triggers:
+            - uuid: b60e342b47a143a5b06da139e6cc1522
+              expression: last(/FS Fusionpbx Zabbix Agent/freeswitch.version,#1)<>last(/FS Fusionpbx Zabbix Agent/freeswitch.version,#2) and length(last(/FS Fusionpbx Zabbix Agent/freeswitch.version))>0
+              name: 'FreeSWITCH: Version has changed'
+              event_name: 'FreeSWITCH: Version has changed (new version: {ITEM.VALUE})'
+              priority: INFO
+              manual_close: 'YES'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 9e49872624e64c32a399e3e49fea5600
+          name: Active calls
+          type: DEPENDENT
+          key: freeswitch.calls.total
+          delay: '0'
+          description: Active calls (show calls count).
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.calls
+          master_item:
+            key: freeswitch.counts.json
+          tags:
+            - tag: component
+              value: calls
+          triggers:
+            - uuid: 5bcc883f60de4552bd0d0364eca2a285
+              expression: dayofweek()>=1 and dayofweek()<=5 and time()>=070000 and time()<180000 and min(/FS Fusionpbx Zabbix Agent/freeswitch.calls.total,1m)>={$MAX_CALLS}
+              name: Weekday PBX high call volume on {HOST.NAME}
+              opdata: 'Calls: {ITEM.LASTVALUE1} (limit {$MAX_CALLS})'
+              priority: HIGH
+              description: 'Mon-Fri 07:00-18:00 (Zabbix server time): calls at or above {$MAX_CALLS} for 1m.'
+              tags:
+                - tag: scope
+                  value: capacity
+            - uuid: 9ec550a5d352431b97460942be21a277
+              expression: dayofweek()>=1 and dayofweek()<=5 and (time()>=180000 or time()<070000) and min(/FS Fusionpbx Zabbix Agent/freeswitch.calls.total,1m)>={$MAX_OOH}
+              name: Weekday out-of-hours PBX high call volume
+              opdata: 'Calls: {ITEM.LASTVALUE1} (limit {$MAX_OOH})'
+              priority: HIGH
+              description: 'Mon-Fri 18:00-07:00 (Zabbix server time): calls at or above {$MAX_OOH} for 1m.'
+              tags:
+                - tag: scope
+                  value: capacity
+            - uuid: 01bf7c7bc9de49109a327828cac6476d
+              expression: dayofweek()>=6 and min(/FS Fusionpbx Zabbix Agent/freeswitch.calls.total,1m)>={$MAX_OOH}
+              name: PBX weekend high call volume
+              opdata: 'Calls: {ITEM.LASTVALUE1} (limit {$MAX_OOH})'
+              priority: HIGH
+              description: 'Saturday and Sunday (Zabbix server time): calls at or above {$MAX_OOH} for 1m.'
+              tags:
+                - tag: scope
+                  value: capacity
+        - uuid: dd2b1ae942774422ae28bb795b7ebb69
+          name: Active channels
+          type: DEPENDENT
+          key: freeswitch.channels.count
+          delay: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.channels
+          master_item:
+            key: freeswitch.counts.json
+          tags:
+            - tag: component
+              value: calls
+        - uuid: d25fb1a2d0b642309f4d18db111d0b70
+          name: Gateway channels
+          type: DEPENDENT
+          key: freeswitch.gateway.channels
+          delay: '0'
+          description: Channels whose name starts with sofia/gateway/, i.e. calls placed through a FreeSWITCH gateway. Inbound carrier calls arrive on the profile, not the gateway, so this is mainly outbound trunk legs.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.gateway_channels
+          master_item:
+            key: freeswitch.counts.json
+          tags:
+            - tag: component
+              value: calls
+        - uuid: 9b0c3ed46f6b4d3fa8e30b2f998b3301
+          name: SIP registrations
+          type: DEPENDENT
+          key: freeswitch.registrations.count
+          delay: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.registrations
+          master_item:
+            key: freeswitch.counts.json
+          tags:
+            - tag: component
+              value: registrations
+        - uuid: 78369128b9e64101bedd07a4f3a8613c
+          name: Gateways
+          type: DEPENDENT
+          key: freeswitch.gateways.total
+          delay: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.total
+          master_item:
+            key: freeswitch.gateways.json
+          tags:
+            - tag: component
+              value: gateways
+        - uuid: c73c2dae58e04cf2a266398b836865f3
+          name: Failed gateways
+          type: DEPENDENT
+          key: freeswitch.gateways.failed
+          delay: '0'
+          description: Gateways whose status is DOWN or whose state is FAILED, FAIL_WAIT, TIMEOUT, EXPIRED, DOWN or UNREGED. Per-gateway alerts come from gateway discovery.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.failed
+          master_item:
+            key: freeswitch.gateways.json
+          tags:
+            - tag: component
+              value: gateways
+      discovery_rules:
+        - uuid: 1c91f46f1d694868848657872f610a82
+          name: Gateway discovery
+          type: DEPENDENT
+          key: freeswitch.gateways.discovery
+          delay: '0'
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#GW.NAME}'
+                value: '{$FS.GW.NAME.MATCHES}'
+                formulaid: A
+              - macro: '{#GW.NAME}'
+                value: '{$FS.GW.NAME.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+                formulaid: B
+              - macro: '{#GW.PROXY}'
+                value: '{$FS.GW.PROXY.MATCHES}'
+                formulaid: C
+              - macro: '{#GW.PROXY}'
+                value: '{$FS.GW.PROXY.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+                formulaid: D
+          lifetime: 7d
+          description: Discovers sofia gateways. FusionPBX names gateways by UUID, so items and alerts also show the proxy.
+          item_prototypes:
+            - uuid: dc4602bd78794a8ab3c7bbdd30a6057d
+              name: 'Gateway {#GW.PROXY}: Health'
+              type: DEPENDENT
+              key: freeswitch.gateway.ok[{#GW.NAME}]
+              delay: '0'
+              description: 1 = up. 0 = registration failed, or OPTIONS ping failing on an IP-auth trunk.
+              valuemap:
+                name: Gateway health
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.data[?(@.name == '{#GW.NAME}')].ok.first()
+              master_item:
+                key: freeswitch.gateways.json
+              tags:
+                - tag: component
+                  value: gateways
+                - tag: gateway
+                  value: '{#GW.PROXY}'
+              trigger_prototypes:
+                - uuid: 7a5e4218fb07457b9b81e1428f707b75
+                  expression: max(/FS Fusionpbx Zabbix Agent/freeswitch.gateway.ok[{#GW.NAME}],{$FS.GW.DOWN.PERIOD})=0 and length(last(/FS Fusionpbx Zabbix Agent/freeswitch.gateway.state[{#GW.NAME}]))>0
+                  name: Gateway {#GW.PROXY} is down
+                  event_name: 'FreeSWITCH gateway {#GW.PROXY} is down (state: {ITEM.LASTVALUE2})'
+                  priority: HIGH
+                  description: Gateway {#GW.NAME} on profile {#GW.PROFILE} has been down for {$FS.GW.DOWN.PERIOD}.
+                  tags:
+                    - tag: scope
+                      value: availability
+            - uuid: 0c28f12071f54b52988b5cb0a47751e3
+              name: 'Gateway {#GW.PROXY}: Registration state'
+              type: DEPENDENT
+              key: freeswitch.gateway.state[{#GW.NAME}]
+              delay: '0'
+              history: 7d
+              value_type: CHAR
+              trends: '0'
+              description: REGED, NOREG (IP auth), FAILED, FAIL_WAIT, TRYING, DOWN, ...
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.data[?(@.name == '{#GW.NAME}')].state.first()
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: freeswitch.gateways.json
+              tags:
+                - tag: component
+                  value: gateways
+                - tag: gateway
+                  value: '{#GW.PROXY}'
+            - uuid: be597342d40042148bd2ad39bb25e5ea
+              name: 'Gateway {#GW.PROXY}: Status'
+              type: DEPENDENT
+              key: freeswitch.gateway.status[{#GW.NAME}]
+              delay: '0'
+              history: 7d
+              value_type: CHAR
+              trends: '0'
+              description: UP or DOWN as decided by FreeSWITCH (registration result and OPTIONS ping).
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.data[?(@.name == '{#GW.NAME}')].status.first()
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1h
+              master_item:
+                key: freeswitch.gateways.json
+              tags:
+                - tag: component
+                  value: gateways
+                - tag: gateway
+                  value: '{#GW.PROXY}'
+            - uuid: 24c287b264c4416b8a166c27a025c44a
+              name: 'Gateway {#GW.PROXY}: Ping time'
+              type: DEPENDENT
+              key: freeswitch.gateway.pingtime[{#GW.NAME}]
+              delay: '0'
+              value_type: FLOAT
+              units: s
+              description: OPTIONS ping round trip. 0 when ping is not enabled on the gateway.
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.data[?(@.name == '{#GW.NAME}')].pingtime.first()
+                - type: MULTIPLIER
+                  parameters:
+                    - '0.001'
+              master_item:
+                key: freeswitch.gateways.json
+              tags:
+                - tag: component
+                  value: gateways
+                - tag: gateway
+                  value: '{#GW.PROXY}'
+            - uuid: c4fe567b1d5243d4b20d6d86bb6bce48
+              name: 'Gateway {#GW.PROXY}: Inbound calls per minute'
+              type: DEPENDENT
+              key: freeswitch.gateway.calls_in.rate[{#GW.NAME}]
+              delay: '0'
+              value_type: FLOAT
+              units: cpm
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.data[?(@.name == '{#GW.NAME}')].calls_in.first()
+                - &id001
+                  type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+                - type: MULTIPLIER
+                  parameters:
+                    - '60'
+              master_item:
+                key: freeswitch.gateways.json
+              tags:
+                - tag: component
+                  value: gateways
+                - tag: gateway
+                  value: '{#GW.PROXY}'
+            - uuid: 676ffaf72d7d44cc8ea10a7a8eea322f
+              name: 'Gateway {#GW.PROXY}: Outbound calls per minute'
+              type: DEPENDENT
+              key: freeswitch.gateway.calls_out.rate[{#GW.NAME}]
+              delay: '0'
+              value_type: FLOAT
+              units: cpm
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.data[?(@.name == '{#GW.NAME}')].calls_out.first()
+                - *id001
+                - type: MULTIPLIER
+                  parameters:
+                    - '60'
+              master_item:
+                key: freeswitch.gateways.json
+              tags:
+                - tag: component
+                  value: gateways
+                - tag: gateway
+                  value: '{#GW.PROXY}'
+            - uuid: 8c3db1f365804e3f857bdd50ab363ad4
+              name: 'Gateway {#GW.PROXY}: Failed outbound calls per minute'
+              type: DEPENDENT
+              key: freeswitch.gateway.failed_calls_out.rate[{#GW.NAME}]
+              delay: '0'
+              value_type: FLOAT
+              units: cpm
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.data[?(@.name == '{#GW.NAME}')].failed_calls_out.first()
+                - *id001
+                - type: MULTIPLIER
+                  parameters:
+                    - '60'
+              master_item:
+                key: freeswitch.gateways.json
+              tags:
+                - tag: component
+                  value: gateways
+                - tag: gateway
+                  value: '{#GW.PROXY}'
+          graph_prototypes:
+            - uuid: 9f06b264f9ed4d869fc3b584e9c8ab93
+              name: 'Gateway {#GW.PROXY}: Calls per minute'
+              graph_items:
+                - color: 199C0D
+                  item:
+                    host: FS Fusionpbx Zabbix Agent
+                    key: freeswitch.gateway.calls_in.rate[{#GW.NAME}]
+                - sortorder: '1'
+                  color: F63100
+                  item:
+                    host: FS Fusionpbx Zabbix Agent
+                    key: freeswitch.gateway.calls_out.rate[{#GW.NAME}]
+                - sortorder: '2'
+                  color: F7941D
+                  item:
+                    host: FS Fusionpbx Zabbix Agent
+                    key: freeswitch.gateway.failed_calls_out.rate[{#GW.NAME}]
+          master_item:
+            key: freeswitch.gateways.json
+          lld_macro_paths:
+            - lld_macro: '{#GW.NAME}'
+              path: $.name
+            - lld_macro: '{#GW.PROFILE}'
+              path: $.profile
+            - lld_macro: '{#GW.PROXY}'
+              path: $.proxy
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.data
+      tags:
+        - tag: class
+          value: application
+        - tag: target
+          value: freeswitch
+      macros:
+        - macro: '{$MAX_CALLS}'
+          value: '160'
+          description: Max calls during normal hours (Mon-Fri 07:00-18:00) before alerting.
+        - macro: '{$MAX_OOH}'
+          value: '20'
+          description: Max calls out of hours and at weekends before alerting.
+        - macro: '{$FS.INTERVAL}'
+          value: 30s
+          description: How often FreeSWITCH status and counts are polled.
+        - macro: '{$FS.GW.INTERVAL}'
+          value: 1m
+          description: How often gateway status is polled.
+        - macro: '{$FS.SESSIONS.MAX.WARN}'
+          value: '80'
+          description: Alert when sessions exceed this % of max-sessions.
+        - macro: '{$FS.CPS.MAX.WARN}'
+          value: '80'
+          description: Alert when the 5-minute CPS peak reaches this % of the CPS limit.
+        - macro: '{$FS.CPU.IDLE.MIN.WARN}'
+          value: '20'
+          description: Alert when idle CPU stays below this % for 5 minutes.
+        - macro: '{$FS.GW.DOWN.PERIOD}'
+          value: 3m
+          description: How long a gateway must be down before alerting.
+        - macro: '{$FS.GW.NAME.MATCHES}'
+          value: .*
+          description: Discover gateways whose name (UUID on FusionPBX) matches.
+        - macro: '{$FS.GW.NAME.NOT_MATCHES}'
+          value: CHANGE_IF_NEEDED
+          description: Skip gateways whose name matches.
+        - macro: '{$FS.GW.PROXY.MATCHES}'
+          value: .*
+          description: Discover gateways whose proxy matches.
+        - macro: '{$FS.GW.PROXY.NOT_MATCHES}'
+          value: CHANGE_IF_NEEDED
+          description: Skip gateways whose proxy matches, e.g. test trunks.
+      valuemaps:
+        - uuid: 76ad291f29b349498c57a8d2f11fe967
+          name: FreeSWITCH ready state
+          mappings:
+            - value: '0'
+              newvalue: Down or unreachable
+            - value: '1'
+              newvalue: Ready
+        - uuid: 9e782220496942faa185e209d9cb024d
+          name: Gateway health
+          mappings:
+            - value: '0'
+              newvalue: Down
+            - value: '1'
+              newvalue: Up
+  triggers:
+    - uuid: 1b861e31467b44738770951405eaeeb3
+      expression: min(/FS Fusionpbx Zabbix Agent/freeswitch.sessions.current,5m)>last(/FS Fusionpbx Zabbix Agent/freeswitch.sessions.max)*{$FS.SESSIONS.MAX.WARN}/100 and last(/FS Fusionpbx Zabbix Agent/freeswitch.sessions.max)>0
+      name: 'FreeSWITCH: Sessions near max-sessions'
+      event_name: 'FreeSWITCH: Sessions above {$FS.SESSIONS.MAX.WARN}% of max-sessions for 5m'
+      opdata: '{ITEM.LASTVALUE1} of {ITEM.LASTVALUE2}'
+      priority: HIGH
+      description: When max-sessions is reached FreeSWITCH rejects new calls.
+      tags:
+        - tag: scope
+          value: capacity
+    - uuid: 4f4ff59cce854322b7daf12280784347
+      expression: last(/FS Fusionpbx Zabbix Agent/freeswitch.sessions_per_sec.peak5min)>=last(/FS Fusionpbx Zabbix Agent/freeswitch.sessions_per_sec.max)*{$FS.CPS.MAX.WARN}/100 and last(/FS Fusionpbx Zabbix Agent/freeswitch.sessions_per_sec.max)>0
+      name: 'FreeSWITCH: CPS near the limit'
+      event_name: 'FreeSWITCH: CPS peak reached {$FS.CPS.MAX.WARN}% of the limit in the last 5m'
+      opdata: Peak {ITEM.LASTVALUE1} of {ITEM.LASTVALUE2}
+      priority: WARNING
+      description: Calls above sessions-per-second are rejected.
+      tags:
+        - tag: scope
+          value: capacity
   graphs:
-    - uuid: b97fc79f5abf445b8d2d2411473ba205
-      name: 'Registration Count'
-      yaxismax: '0'
+    - uuid: 2a89a7345b074284976df73d487bb6fa
+      name: 'FreeSWITCH: Calls and channels'
       graph_items:
         - color: 199C0D
-          calc_fnc: ALL
           item:
-            host: 'FS Fusionpbx Zabbix Agent'
+            host: FS Fusionpbx Zabbix Agent
+            key: freeswitch.calls.total
+        - sortorder: '1'
+          color: F63100
+          item:
+            host: FS Fusionpbx Zabbix Agent
+            key: freeswitch.channels.count
+        - sortorder: '2'
+          color: 2774A4
+          item:
+            host: FS Fusionpbx Zabbix Agent
+            key: freeswitch.gateway.channels
+    - uuid: d20e12d543df417d855845b09aa84175
+      name: 'FreeSWITCH: Sessions'
+      graph_items:
+        - color: 199C0D
+          item:
+            host: FS Fusionpbx Zabbix Agent
+            key: freeswitch.sessions.current
+        - sortorder: '1'
+          color: F63100
+          item:
+            host: FS Fusionpbx Zabbix Agent
+            key: freeswitch.sessions.peak5min
+    - uuid: ecf68ba09c1943e7a25227dba0badfa8
+      name: 'FreeSWITCH: Calls per second'
+      graph_items:
+        - color: 199C0D
+          item:
+            host: FS Fusionpbx Zabbix Agent
+            key: freeswitch.sessions_per_sec.current
+        - sortorder: '1'
+          color: F63100
+          item:
+            host: FS Fusionpbx Zabbix Agent
+            key: freeswitch.sessions_per_sec.peak5min
+        - sortorder: '2'
+          color: 2774A4
+          item:
+            host: FS Fusionpbx Zabbix Agent
+            key: freeswitch.sessions_per_sec.max
+    - uuid: b97fc79f5abf445b8d2d2411473ba205
+      name: 'FreeSWITCH: SIP registrations'
+      graph_items:
+        - color: 199C0D
+          item:
+            host: FS Fusionpbx Zabbix Agent
             key: freeswitch.registrations.count
+    - uuid: 1cecda5bb2274f4fa91b77b23b955d3b
+      name: 'FreeSWITCH: Idle CPU'
+      graph_items:
+        - color: 199C0D
+          item:
+            host: FS Fusionpbx Zabbix Agent
+            key: freeswitch.cpu.idle
+        - sortorder: '1'
+          color: F63100
+          item:
+            host: FS Fusionpbx Zabbix Agent
+            key: freeswitch.cpu.idle_min

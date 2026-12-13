@@ -1,19 +1,16 @@
 # /etc/zabbix/freeswitch_monitor.conf
-# Sourced by freeswitch_metric.sh on each run.
+# Sourced by freeswitch_metric.sh on each run. install.sh fills in the
+# detected paths; edit and re-run install.sh, or edit this file directly.
 
 # Path to fs_cli binary.
-# On many FusionPBX Debian installs this is /usr/bin/fs_cli.
-# On source installs it may be /usr/local/freeswitch/bin/fs_cli.
+# FusionPBX Debian package installs: /usr/bin/fs_cli
+# Source installs:                   /usr/local/freeswitch/bin/fs_cli
 FS_CLI="/usr/bin/fs_cli"
 
-# Timeout in seconds for fs_cli commands
+# Timeout in seconds for each fs_cli command
 FS_TIMEOUT=5
 
-# Path to iptables binary
-IPTABLES="/usr/sbin/iptables"
-
-# Timeout in seconds for iptables commands
-IPTABLES_TIMEOUT=5
-
-# FusionPBX Event Guard chains to monitor
-EVENT_GUARD_CHAINS="sip-auth-ip sip-auth-fail"
+# Extra fs_cli arguments, e.g. "-H 127.0.0.1 -P 8021".
+# Do NOT put the ESL password here (it would be visible in `ps`): put it in
+# /etc/fs_cli.conf instead - see README "Event socket password".
+FS_CLI_ARGS=""
