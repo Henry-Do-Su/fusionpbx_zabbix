@@ -56,6 +56,7 @@ A gateway counts as **down** when FreeSWITCH reports its status as `DOWN` (regis
 | DISASTER | FreeSWITCH is down or not responding on the event socket (2 checks) |
 | HIGH | Gateway {proxy} is down for `{$FS.GW.DOWN.PERIOD}` |
 | HIGH | Sessions above `{$FS.SESSIONS.MAX.WARN}`% of max-sessions for 5m |
+| HIGH | High call volume: weekdays 07:00–18:00 ≥ `{$MAX_CALLS}` calls, out of hours and weekends ≥ `{$MAX_OOH}` calls (for 1m, Zabbix server time) |
 | WARNING | CPS 5-minute peak reached `{$FS.CPS.MAX.WARN}`% of the CPS limit |
 | WARNING | Idle CPU below `{$FS.CPU.IDLE.MIN.WARN}`% for 5m |
 | WARNING | FreeSWITCH restarted (uptime < 10m) |
@@ -65,6 +66,8 @@ A gateway counts as **down** when FreeSWITCH reports its status as `DOWN` (regis
 
 | Macro | Default | Purpose |
 |---|---|---|
+| `{$MAX_CALLS}` | `160` | Calls that count as high volume, weekdays 07:00–18:00 |
+| `{$MAX_OOH}` | `20` | Calls that count as high volume out of hours and at weekends |
 | `{$FS.INTERVAL}` | `30s` | Status / counts polling interval |
 | `{$FS.GW.INTERVAL}` | `1m` | Gateway polling interval |
 | `{$FS.SESSIONS.MAX.WARN}` | `80` | % of max-sessions to alert at |
